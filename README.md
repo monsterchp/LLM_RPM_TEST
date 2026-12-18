@@ -21,12 +21,25 @@ python main.py
 
 ## 使用步骤
 
-1. 填入 **Base URL**（如 `https://api.openai.com`、`https://api.anthropic.com`、`http://localhost:11434`）。没有 `/v1` 后缀时会自动补上。
-2. 填入 **API Key**（仅存于内存，不写文件、不进日志）。
+1. 填入 **Base URL**（如 `https://api.openai.com`、`https://api.anthropic.com`、`http://localhost:11434`），或从下拉框选择 `base_urls.csv` 中的预设（会同时填入 API Key）。没有 `/v1` 后缀时会自动补上。
+2. 填入 **API Key**（手动输入的 Key 仅存于内存，不写文件、不进日志）。
 3. 选择 **API 格式**（OpenAI 兼容 / Anthropic 原生 / 自动识别）。
-4. 点 **列出模型**，从下拉框选模型，或直接输入模型名。
+4. 点 **列出模型**，从下拉框选模型，或直接输入模型名。模型很多时可在 **名称过滤** 输入关键词（如 `deepseek`，不区分大小写，空格分隔多个关键词需同时包含），下拉框只列出匹配的模型。
 5. 选 **模式**（压测 / 单次），设置时长（秒）或次数、并发数、max_tokens、请求内容。
 6. 点 **▶ 开始测试**；运行中可点 **■ 停止**。
+
+## Base URL 预设（base_urls.csv）
+
+程序目录下的 `base_urls.csv`（首次启动自动创建，已加入 `.gitignore`）保存常用的 Base URL 与 API Key，按以下格式追加，改完点 **重新加载 CSV** 即可：
+
+```
+#1,opencode
+#base_url="https://opencode.ai/zen/v1",
+#api_key="sk-xxxxxxxxx"
+#2,xxxxxx
+#base_url="https://xxxxxx",
+#api_key="sk-xxxxxxxxx"
+```
 
 ## 项目结构
 
@@ -35,6 +48,7 @@ python main.py
 | `main.py` | Tkinter GUI + 线程 / 队列调度 |
 | `providers.py` | OpenAI / Anthropic 统一抽象层（list_models / chat / chat_stream） |
 | `rpm_tester.py` | 压测引擎 + 单次延迟引擎 + 结果统计 |
+| `presets.py` | 读取 / 创建 `base_urls.csv` 预设 |
 | `requirements.txt` | 依赖（仅 `requests`） |
 
 依赖方向单向：`main.py → rpm_tester.py → providers.py`。

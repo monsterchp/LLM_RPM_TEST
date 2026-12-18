@@ -17,6 +17,7 @@ from providers import (
     KIND_ANTHROPIC, KIND_AUTO, KIND_OPENAI,
     ProviderError, create_provider, detect_provider_kind,
 )
+from presets import PRESET_FILENAME, Preset, load_presets, preset_path
 from rpm_tester import (
     LogBus, SingleConfig, SingleTester, StressConfig, StressTester,
 )
@@ -73,10 +74,14 @@ class App:
 
         ttk.Label(conn, text="Base URL:").grid(row=0, column=0, sticky="w")
         self.url_var = tk.StringVar(value="")
-        self.url_entry = ttk.Entry(conn, textvariable=self.url_var)
-        self.url_entry.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
-        ttk.Label(conn, text="如 https://api.openai.com 或 http://localhost:11434（自动补 /v1）")\
-            .grid(row=0, column=2, sticky="w")
+        self.presets: list[Preset] = []
+        self.url_combo = ttk.Combobox(conn, textvariable=self.url_var, height=25)
+        self.url_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
+        self.url_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
+        self.reload_btn = ttk.Button(conn, text="重新加载 CSV", command=self._load_presets)
+        self.reload_btn.grid(row=0, column=2, sticky="w", padx=4)
+        ttk.Label(conn, text=f"可从下拉选择（来自 {PRESET_FILENAME}），也可直接输入；自动补 /v1")\
+            .grid(row=3, column=1, columnspan=2, sticky="w", padx=4)
 
         ttk.Label(conn, text="API Key:").grid(row=1, column=0, sticky="w")
         self.key_var = tk.StringVar(value="")
@@ -98,9 +103,18 @@ class App:
         model.columnconfigure(1, weight=1)
         ttk.Label(model, text="模型名称:").grid(row=0, column=0, sticky="w")
         self.model_var = tk.StringVar(value="")
-        self.model_combo = ttk.Combobox(model, textvariable=self.model_var)
+        self.all_models: list[str] = []
+        self.model_combo = ttk.Combobox(model, textvariable=self.model_var, height=25)
         self.model_combo.grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Label(model, text="可从下拉选择，也可直接输入").grid(row=0, column=2, sticky="w", padx=4)
+
+        ttk.Label(model, text="名称过滤:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.filter_var = tk.StringVar(value="")
+        ttk.Entry(model, textvariable=self.filter_var)\
+            .grid(row=1, column=1, sticky="ew", padx=4, pady=(4, 0))
+        self.filter_hint = ttk.Label(model, text="如 deepseek（不区分大小写，空格分隔多个关键词）")
+        self.filter_hint.grid(row=1, column=2, sticky="w", padx=4, pady=(4, 0))
+        self.filter_var.trace_add("write", lambda *_: self._apply_model_filter())
 
         # 3) 测试配置
         test = ttk.LabelFrame(main, text="测试配置", padding=6)
@@ -172,6 +186,34 @@ class App:
             else:
                 self.log_text.tag_configure(tag, foreground=color)
 
+        self._load_presets()
+
+    # ---------- 预设 Base URL / API Key ----------
+
+    def _load_presets(self):
+        path = preset_path()
+        try:
+            self.presets = load_presets(path)
+        except Exception as e:
+            self.presets = []
+            self._append_log("ERROR", f"读取 {path} 失败: {e}")
+            return
+        self.url_combo["values"] = [p.label for p in self.presets]
+        self._append_log("INFO", f"从 {path} 加载了 {len(self.presets)} 个 Base URL 预设")
+
+    def _on_preset_selected(self, _event=None):
+        idx = self.url_combo.current()
+        if not 0 <= idx < len(self.presets):
+            return
+        p = self.presets[idx]
+        # 下拉显示的是「名称 | URL」，选中后只保留 URL
+        self.url_var.set(p.base_url)
+        self.key_var.set(p.api_key)
+        self.all_models = []
+        self._apply_model_filter()
+        self.model_var.set("")
+        self._append_log("INFO", f"已选择预设 #{p.index} {p.name}: {p.base_url}")
+
     def _on_mode_change(self, _event=None):
         if self.mode_var.get().startswith("压测"):
             self.duration_hint.config(text="压测时长(秒)")
@@ -220,11 +262,23 @@ class App:
         self.root.after(50, self._poll_queue)
 
     def _fill_models(self, models: list):
-        self.model_combo["values"] = models
-        if models and not self.model_var.get():
-            self.model_var.set(models[0])
+        self.all_models = list(models)
+        shown = self._apply_model_filter()
+        if shown and not self.model_var.get():
+            self.model_var.set(shown[0])
         self.list_btn.config(state=tk.NORMAL)
         self.busy = False
+
+    def _apply_model_filter(self) -> list[str]:
+        """按名称过滤下拉列表：所有关键词都包含即保留（不区分大小写）。"""
+        words = self.filter_var.get().lower().split()
+        shown = [m for m in self.all_models if all(w in m.lower() for w in words)]
+        self.model_combo["values"] = shown
+        if self.all_models:
+            self.filter_hint.config(text=f"显示 {len(shown)} / {len(self.all_models)} 个模型")
+        else:
+            self.filter_hint.config(text="如 deepseek（不区分大小写，空格分隔多个关键词）")
+        return shown
 
     # ---------- 动作 ----------
 
