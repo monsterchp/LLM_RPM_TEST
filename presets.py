@@ -14,11 +14,7 @@ from pathlib import Path
 
 PRESET_FILENAME = "base_urls.csv"
 
-TEMPLATE = (
-    "#1,opencode\n"
-    '#base_url="https://opencode.ai/zen/v1",\n'
-    '#api_key="sk-xxxxxxxxx"\n'
-)
+TEMPLATE = ""
 
 _HEADER_RE = re.compile(r"^(\d+)\s*[,.、]\s*(.*?)\s*,?$")
 _FIELD_RE = re.compile(r"""^(base_url|api_key)\s*[=:]\s*["']?(.*?)["']?\s*[,;]?$""", re.IGNORECASE)
@@ -67,6 +63,26 @@ def parse_presets(text: str) -> list[Preset]:
         if m and current is not None:
             setattr(current, m.group(1).lower(), m.group(2).strip())
     return [p for p in presets if p.base_url]
+
+
+def format_presets(presets: list[Preset]) -> str:
+    return "".join(
+        f"#{p.index},{p.name}\n"
+        f'#base_url="{p.base_url}",\n'
+        f'#api_key="{p.api_key}"\n'
+        for p in presets
+    )
+
+
+def save_presets(presets: list[Preset], path: Path | None = None) -> list[Preset]:
+    """按 1..n 重新编号后整体写回文件（先写临时文件再替换，避免写一半损坏）。"""
+    path = path or preset_path()
+    renumbered = [Preset(str(i), p.name, p.base_url, p.api_key)
+                  for i, p in enumerate(presets, 1)]
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(format_presets(renumbered), encoding="utf-8")
+    tmp.replace(path)
+    return renumbered
 
 
 def load_presets(path: Path | None = None) -> list[Preset]:

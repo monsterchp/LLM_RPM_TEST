@@ -8,16 +8,18 @@
 
 import ctypes
 import queue
+import re
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
+from urllib.parse import urlparse
 
 from providers import (
     KIND_ANTHROPIC, KIND_AUTO, KIND_OPENAI,
     ProviderError, create_provider, detect_provider_kind,
 )
-from presets import PRESET_FILENAME, Preset, load_presets, preset_path
+from presets import PRESET_FILENAME, Preset, load_presets, preset_path, save_presets
 from rpm_tester import (
     LogBus, SingleConfig, SingleTester, StressConfig, StressTester,
 )
@@ -87,6 +89,16 @@ class App:
         self.key_var = tk.StringVar(value="")
         self.key_entry = ttk.Entry(conn, textvariable=self.key_var, show="*")
         self.key_entry.grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        preset_btns = ttk.Frame(conn)
+        preset_btns.grid(row=1, column=2, sticky="w", padx=4)
+        self.save_preset_btn = ttk.Button(preset_btns, text="保存到 CSV",
+                                          command=self.on_save_preset, state=tk.DISABLED)
+        self.save_preset_btn.pack(side=tk.LEFT)
+        self.del_preset_btn = ttk.Button(preset_btns, text="从 CSV 删除",
+                                         command=self.on_delete_preset, state=tk.DISABLED)
+        self.del_preset_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.url_var.trace_add("write", self._update_preset_buttons)
+        self.key_var.trace_add("write", self._update_preset_buttons)
 
         ttk.Label(conn, text="API 格式:").grid(row=2, column=0, sticky="w")
         self.kind_var = tk.StringVar(value=KIND_OPENAI)
@@ -197,9 +209,96 @@ class App:
         except Exception as e:
             self.presets = []
             self._append_log("ERROR", f"读取 {path} 失败: {e}")
+            self._refresh_preset_combo()
             return
-        self.url_combo["values"] = [p.label for p in self.presets]
+        self._refresh_preset_combo()
         self._append_log("INFO", f"从 {path} 加载了 {len(self.presets)} 个 Base URL 预设")
+
+    def _refresh_preset_combo(self):
+        self.url_combo["values"] = [p.label for p in self.presets]
+        self._update_preset_buttons()
+
+    def _current_url_key(self) -> tuple[str, str]:
+        return self.url_var.get().strip(), self.key_var.get().strip()
+
+    @staticmethod
+    def _find_preset(presets: list[Preset], url: str, key: str) -> Preset | None:
+        return next((p for p in presets if p.base_url == url and p.api_key == key), None)
+
+    def _update_preset_buttons(self, *_):
+        """当前 URL+Key 已在 CSV 中 -> 可删除；否则（手动填写）-> 可保存。"""
+        url, key = self._current_url_key()
+        exists = self._find_preset(self.presets, url, key) is not None
+        self.save_preset_btn.config(state=tk.NORMAL if url and not exists else tk.DISABLED)
+        self.del_preset_btn.config(state=tk.NORMAL if exists else tk.DISABLED)
+
+    def on_save_preset(self):
+        url, key = self._current_url_key()
+        if not url:
+            self._append_log("ERROR", "请先填写 Base URL")
+            return
+        if any(c in url + key for c in "#\r\n\""):
+            self._append_log("ERROR", "Base URL / API Key 不能包含 # 、引号或换行，无法保存到 CSV")
+            return
+        path = preset_path()
+        try:
+            presets = load_presets(path)  # 以磁盘为准，避免覆盖外部修改
+        except Exception as e:
+            self._append_log("ERROR", f"读取 {path} 失败: {e}")
+            return
+        dup = self._find_preset(presets, url, key)
+        if dup is not None:
+            self.presets = presets
+            self._refresh_preset_combo()
+            self._append_log("WARN", f"CSV 中已存在相同条目 #{dup.index} {dup.name}，未重复保存")
+            return
+        default_name = urlparse(url if "://" in url else f"http://{url}").hostname or ""
+        name = simpledialog.askstring("保存到 CSV", "请输入该条目的名称：",
+                                      initialvalue=default_name, parent=self.root)
+        if name is None:
+            return
+        name = re.sub(r"[#\r\n]", " ", name).strip().strip(",").strip()
+        presets.append(Preset(index="", name=name, base_url=url, api_key=key))
+        try:
+            self.presets = save_presets(presets, path)
+        except Exception as e:
+            self._append_log("ERROR", f"写入 {path} 失败: {e}")
+            return
+        self._refresh_preset_combo()
+        p = self.presets[-1]
+        self._append_log("INFO", f"已保存到 CSV: #{p.index} {p.name}: {p.base_url}")
+
+    def on_delete_preset(self):
+        url, key = self._current_url_key()
+        target = self._find_preset(self.presets, url, key)
+        if target is None:
+            self._append_log("ERROR", "当前 Base URL / API Key 不在 CSV 中")
+            return
+        if not messagebox.askyesno("从 CSV 删除", f"确定从 CSV 删除以下条目？\n\n{target.label}",
+                                   parent=self.root):
+            return
+        path = preset_path()
+        try:
+            presets = load_presets(path)
+        except Exception as e:
+            self._append_log("ERROR", f"读取 {path} 失败: {e}")
+            return
+        match = next((p for p in presets if (p.name, p.base_url, p.api_key)
+                      == (target.name, target.base_url, target.api_key)), None)
+        if match is None:
+            self.presets = presets
+            self._refresh_preset_combo()
+            self._append_log("WARN", "CSV 已被外部修改，未找到该条目，已重新加载")
+            return
+        presets.remove(match)
+        try:
+            self.presets = save_presets(presets, path)
+        except Exception as e:
+            self._append_log("ERROR", f"写入 {path} 失败: {e}")
+            return
+        self._refresh_preset_combo()
+        self._append_log("INFO", f"已从 CSV 删除 #{target.index} {target.name}: {target.base_url}，"
+                                 f"剩余 {len(self.presets)} 条（序号已重排）")
 
     def _on_preset_selected(self, _event=None):
         idx = self.url_combo.current()
