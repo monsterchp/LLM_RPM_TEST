@@ -1,16 +1,21 @@
 # -*- coding: utf-8 -*-
 """Provider 抽象层：统一 OpenAI 兼容格式与 Anthropic 原生格式。
 
-上层（rpm_tester / main）只使用三个方法：
-    list_models() / chat() / chat_stream()
+上层（rpm_tester / main）只使用以下公开方法：
+    list_models() / chat() / chat_stream() / build_request_preview() / close()
 所有格式差异收敛在子类的钩子方法里：
-    _headers / _endpoint / _chat_body / _parse_response / _parse_stream
+    _headers / _endpoint / _chat_body / _parse_response / _parse_stream_line
+    / _adapt_after_error / _first_page_params / _next_page_params
 """
 
 import json
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from time import monotonic
+from urllib.parse import urlparse
 
 import requests
 
@@ -21,6 +26,14 @@ class ProviderError(Exception):
 
 # 日志中请求/响应体超过该长度时截断
 MAX_DUMP_LEN = 1200
+# 模型列表最多翻页次数（防止服务端分页实现异常导致死循环）
+MAX_MODEL_PAGES = 50
+
+# 限流相关响应头前缀（OpenAI / Anthropic / IETF 草案 / 各类网关常见写法）
+_RATELIMIT_PREFIXES = ("x-ratelimit", "x-rate-limit", "anthropic-ratelimit",
+                       "ratelimit", "rate-limit")
+# 错误响应头中不记录的字段（可能含会话凭据）
+_SENSITIVE_HEADERS = frozenset({"set-cookie", "cookie", "authorization", "x-api-key"})
 
 
 def _truncate(text: str, limit: int = MAX_DUMP_LEN) -> str:
@@ -43,22 +56,64 @@ def _looks_rate_limited(text: str) -> bool:
     return any(k in t for k in ("rate limit", "rate_limit", "too many requests"))
 
 
+def parse_retry_after(headers) -> float | None:
+    """解析退避时间（秒）：retry-after-ms > retry-after(秒数 / HTTP-date)。"""
+    ms = headers.get("retry-after-ms")
+    if ms:
+        try:
+            return max(float(ms) / 1000, 0.0)
+        except ValueError:
+            pass
+    ra = headers.get("retry-after")
+    if not ra:
+        return None
+    try:
+        return max(float(ra), 0.0)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(ra)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return max((dt - datetime.now(timezone.utc)).total_seconds(), 0.0)
+
+
+def extract_ratelimit_headers(headers) -> dict[str, str]:
+    """提取服务端声明的限额信息（如 x-ratelimit-limit-requests）。"""
+    return {k.lower(): v for k, v in headers.items()
+            if k.lower().startswith(_RATELIMIT_PREFIXES)}
+
+
+def _mark_token(state: dict) -> None:
+    """记录流式 token 片段到达时间（首个 + 最后一个）。"""
+    now = monotonic()
+    if state.get("first_text_at") is None:
+        state["first_text_at"] = now
+    state["last_text_at"] = now
+
+
 @dataclass
 class ChatResult:
     ok: bool = False
     status_code: int = 0          # HTTP 状态码，网络异常时为 0
     is_429: bool = False          # HTTP 429
     is_rate_limited: bool = False # 429 或错误文本疑似限流
-    retry_after: float | None = None  # Retry-After 头（秒）
+    retry_after: float | None = None  # 服务端建议的退避时间（秒）
     text: str = ""
     latency_ms: float = 0.0
-    ttf_ms: float | None = None       # 首字节时间（仅流式）
-    first_text_ms: float | None = None  # 首个含文本片段（仅流式）
+    ttf_ms: float | None = None       # 首字节时间（仅流式，首个非空 SSE 行）
+    first_text_ms: float | None = None  # 首个 token 片段（正文或推理内容）的时间（仅流式）
+    last_text_ms: float | None = None   # 最后一个 token 片段的时间（仅流式）
     input_tokens: int | None = None
     output_tokens: int | None = None
     request_dump: str = ""        # 请求体（已脱敏/截断，供日志）
     response_dump: str = ""       # 响应体（已截断，供日志）
     error: str | None = None
+    cancelled: bool = False       # 流式读取被取消
+    ratelimit_headers: dict = field(default_factory=dict)
+    error_headers: dict = field(default_factory=dict)  # 非 2xx 时的完整响应头（已去除敏感字段）
 
 
 @dataclass
@@ -67,13 +122,14 @@ class ModelInfo:
 
 
 def normalize_base_url(url: str) -> str:
-    """去空格/尾部斜杠；没有 /v1 后缀时自动补上。"""
+    """去空格/尾部斜杠；仅当 URL 没有路径时自动补 /v1，已有路径则原样使用
+    （兼容 /api/v3、/api/paas/v4、/v1beta/openai 等非标准前缀）。"""
     url = url.strip().rstrip("/")
     if not url:
         raise ProviderError("Base URL 不能为空")
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    if not url.endswith("/v1"):
+    if not urlparse(url).path:
         url += "/v1"
     return url
 
@@ -109,9 +165,24 @@ class BaseProvider(ABC):
 
     @abstractmethod
     def _parse_stream_line(self, state: dict, line: str) -> None:
-        """解析一行 SSE，累加到 state（text/output_tokens/input_tokens/done）。"""
+        """解析一行 SSE，累加到 state（text/output_tokens/input_tokens/done/error）。"""
+
+    def _adapt_after_error(self, result: ChatResult) -> bool:
+        """请求失败后，若能通过调整请求格式修复（如参数名不兼容），
+        调整内部状态并返回 True，调用方会立即重试一次。"""
+        return False
+
+    def _first_page_params(self) -> dict:
+        return {}
+
+    def _next_page_params(self, data: dict, params: dict) -> dict | None:
+        """模型列表分页：返回下一页查询参数，None 表示没有下一页。"""
+        return None
 
     # ---------- 公共实现 ----------
+
+    def close(self) -> None:
+        self.session.close()
 
     def _dump(self, obj) -> str:
         try:
@@ -120,27 +191,59 @@ class BaseProvider(ABC):
             text = str(obj)
         return _truncate(_mask_key(text, self.api_key))
 
+    def build_request_preview(self, model: str, prompt: str, max_tokens: int,
+                              stream: bool = False) -> str:
+        """供日志展示的请求体（已脱敏/截断）。"""
+        return self._dump(self._chat_body(model, prompt, max_tokens, stream))
+
     def list_models(self) -> list[ModelInfo]:
         url = f"{self.base_url}/models"
-        try:
-            resp = self.session.get(url, headers=self._headers(), timeout=(10, 30))
-        except requests.RequestException as e:
-            raise ProviderError(f"请求 {url} 失败: {_mask_key(str(e), self.api_key)}") from e
-        if resp.status_code != 200:
-            raise ProviderError(
-                f"GET /models 返回 HTTP {resp.status_code}: {_truncate(resp.text, 300)}"
-            )
-        try:
-            data = resp.json()
-            items = data.get("data", [])
-            ids = [m["id"] for m in items if isinstance(m, dict) and "id" in m]
-        except (ValueError, KeyError, TypeError) as e:
-            raise ProviderError(f"无法解析模型列表响应: {_truncate(resp.text, 300)}") from e
+        params = self._first_page_params()
+        ids: list[str] = []
+        for _ in range(MAX_MODEL_PAGES):
+            try:
+                resp = self.session.get(url, headers=self._headers(),
+                                        params=params or None, timeout=(10, 30))
+            except requests.RequestException as e:
+                raise ProviderError(f"请求 {url} 失败: {_mask_key(str(e), self.api_key)}") from e
+            if resp.status_code != 200:
+                raise ProviderError(
+                    f"GET /models 返回 HTTP {resp.status_code}: {_truncate(resp.text, 300)}"
+                )
+            try:
+                data = resp.json()
+                items = data.get("data", [])
+                ids += [m["id"] for m in items if isinstance(m, dict) and "id" in m]
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                raise ProviderError(f"无法解析模型列表响应: {_truncate(resp.text, 300)}") from e
+            params = self._next_page_params(data, params)
+            if params is None:
+                break
         return [ModelInfo(id=i) for i in ids]
 
     def chat(self, model: str, prompt: str, max_tokens: int = 64,
              timeout: float | tuple | None = None) -> ChatResult:
         """非流式聊天。返回统一 ChatResult，不抛异常。"""
+        result = ChatResult()
+        for _ in range(3):
+            result = self._chat_once(model, prompt, max_tokens, timeout)
+            if result.ok or not self._adapt_after_error(result):
+                break
+        return result
+
+    def chat_stream(self, model: str, prompt: str, max_tokens: int = 64,
+                    timeout: float | tuple | None = None,
+                    cancel_event: threading.Event | None = None) -> ChatResult:
+        """流式聊天，测量首字节时间 (TTF)。返回统一 ChatResult，不抛异常。
+        cancel_event 被设置时在下一行 SSE 到达时中断读取。"""
+        result = ChatResult()
+        for _ in range(3):
+            result = self._chat_stream_once(model, prompt, max_tokens, timeout, cancel_event)
+            if result.ok or result.cancelled or not self._adapt_after_error(result):
+                break
+        return result
+
+    def _chat_once(self, model, prompt, max_tokens, timeout) -> ChatResult:
         body = self._chat_body(model, prompt, max_tokens, stream=False)
         url = self.base_url + self._endpoint()
         result = ChatResult(request_dump=self._dump(body))
@@ -157,25 +260,27 @@ class BaseProvider(ABC):
             return result
         result.latency_ms = (monotonic() - t0) * 1000
         result.status_code = resp.status_code
+        result.ratelimit_headers = extract_ratelimit_headers(resp.headers)
         result.response_dump = _truncate(_mask_key(resp.text, self.api_key))
         self._classify_error(result, resp)
         if result.ok:
             try:
                 result.text, result.input_tokens, result.output_tokens = \
                     self._parse_response(resp.json())
-            except (ValueError, KeyError, TypeError, IndexError) as e:
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
                 result.ok = False
                 result.error = f"响应解析失败: {e}"
+                result.is_rate_limited = _looks_rate_limited(resp.text)
         return result
 
-    def chat_stream(self, model: str, prompt: str, max_tokens: int = 64,
-                    timeout: float | tuple | None = None) -> ChatResult:
-        """流式聊天，测量首字节时间 (TTF)。返回统一 ChatResult，不抛异常。"""
+    def _chat_stream_once(self, model, prompt, max_tokens, timeout,
+                          cancel_event) -> ChatResult:
         body = self._chat_body(model, prompt, max_tokens, stream=True)
         url = self.base_url + self._endpoint()
         result = ChatResult(request_dump=self._dump(body))
-        state = {"text": [], "input_tokens": None, "output_tokens": None, "done": False,
-                 "raw_lines": []}
+        state = {"text": [], "input_tokens": None, "output_tokens": None,
+                 "done": False, "error": None, "first_text_at": None,
+                 "last_text_at": None}
         t0 = monotonic()
         try:
             resp = self.session.post(
@@ -188,6 +293,8 @@ class BaseProvider(ABC):
             result.response_dump = result.error
             return result
         result.status_code = resp.status_code
+        result.ratelimit_headers = extract_ratelimit_headers(resp.headers)
+        got_line = False
         try:
             if resp.status_code != 200:
                 result.response_dump = _truncate(_mask_key(resp.text, self.api_key))
@@ -195,11 +302,14 @@ class BaseProvider(ABC):
                 result.latency_ms = (monotonic() - t0) * 1000
                 return result
             for line in resp.iter_lines(decode_unicode=True):
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
                 if not line:
                     continue
                 if result.ttf_ms is None:
                     result.ttf_ms = (monotonic() - t0) * 1000  # 首个非空行 = 首字节
-                state["raw_lines"].append(line)
+                got_line = True
                 self._parse_stream_line(state, line)
                 if state["done"]:
                     break
@@ -211,15 +321,24 @@ class BaseProvider(ABC):
         result.text = "".join(state["text"])
         result.input_tokens = state["input_tokens"]
         result.output_tokens = state["output_tokens"]
-        # 首个含文本片段的时间（OpenAI 首包常是空 role 块，这个更接近感知）
-        # 由子类在 _parse_stream_line 中写入 state["first_text_at"]
-        if state.get("first_text_at") is not None:
+        # 首/末 token 片段时间（OpenAI 首包常是空 role 块；末片段之后的等待不算生成）
+        if state["first_text_at"] is not None:
             result.first_text_ms = (state["first_text_at"] - t0) * 1000
-        if result.error is None and resp.status_code == 200:
-            result.ok = True
+        if state["last_text_at"] is not None:
+            result.last_text_ms = (state["last_text_at"] - t0) * 1000
+        if state["error"]:
+            # 200 状态下流内返回的错误（如 Anthropic error 事件）
+            result.error = _truncate(_mask_key(str(state["error"]), self.api_key), 300)
+            result.is_rate_limited = _looks_rate_limited(result.error)
+        elif result.cancelled:
+            result.error = "已取消"
+        elif result.error is None and not got_line:
+            result.error = "空响应：未收到任何流式数据"
+        result.ok = result.error is None
         result.response_dump = _truncate(
             _mask_key(json.dumps({"text": result.text,
-                                  "output_tokens": result.output_tokens},
+                                  "output_tokens": result.output_tokens,
+                                  "error": result.error},
                                  ensure_ascii=False), self.api_key))
         return result
 
@@ -230,12 +349,9 @@ class BaseProvider(ABC):
             return
         result.is_429 = resp.status_code == 429
         result.is_rate_limited = result.is_429 or _looks_rate_limited(resp.text)
-        ra = resp.headers.get("retry-after")
-        if ra:
-            try:
-                result.retry_after = float(ra)
-            except ValueError:
-                pass
+        result.retry_after = parse_retry_after(resp.headers)
+        result.error_headers = {k.lower(): v for k, v in resp.headers.items()
+                                if k.lower() not in _SENSITIVE_HEADERS}
         # 尝试从错误体提取可读信息，两种格式都兼容
         msg = resp.text
         try:
@@ -247,11 +363,19 @@ class BaseProvider(ABC):
                     msg = data["message"]
         except ValueError:
             pass
-        result.error = _truncate(_mask_key(msg, self.api_key), 300)
+        result.error = _truncate(_mask_key(str(msg), self.api_key), 300)
 
 
 class OpenAIProvider(BaseProvider):
     """OpenAI 兼容格式：OpenAI / OpenRouter / DeepSeek / vLLM / Ollama 等。"""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 120.0):
+        super().__init__(base_url, api_key, timeout)
+        # 新模型（o 系列等）只接受 max_completion_tokens；遇到对应 400 时自动切换
+        self.use_max_completion_tokens = False
+        # 流式请求带 stream_options.include_usage 以获取 token 用量；
+        # 个别兼容服务不认该字段，遇到对应 400 时自动去掉
+        self.stream_usage = True
 
     def _headers(self) -> dict:
         return {
@@ -263,14 +387,29 @@ class OpenAIProvider(BaseProvider):
         return "/chat/completions"
 
     def _chat_body(self, model: str, prompt: str, max_tokens: int, stream: bool) -> dict:
+        tokens_key = "max_completion_tokens" if self.use_max_completion_tokens else "max_tokens"
         body = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
+            tokens_key: max_tokens,
         }
         if stream:
             body["stream"] = True
+            if self.stream_usage:
+                body["stream_options"] = {"include_usage": True}
         return body
+
+    def _adapt_after_error(self, result: ChatResult) -> bool:
+        if result.status_code != 400:
+            return False
+        msg = f"{result.error or ''} {result.response_dump}".lower()
+        if not self.use_max_completion_tokens and "max_completion_tokens" in msg:
+            self.use_max_completion_tokens = True
+            return True
+        if self.stream_usage and ("stream_options" in msg or "include_usage" in msg):
+            self.stream_usage = False
+            return True
+        return False
 
     def _parse_response(self, data: dict) -> tuple[str, int | None, int | None]:
         text = data["choices"][0]["message"]["content"] or ""
@@ -288,15 +427,23 @@ class OpenAIProvider(BaseProvider):
             data = json.loads(payload)
         except ValueError:
             return
+        if not isinstance(data, dict):
+            return
+        err = data.get("error")
+        if err:
+            state["error"] = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            state["done"] = True
+            return
         try:
-            delta = data["choices"][0].get("delta", {})
-        except (KeyError, IndexError, TypeError):
+            delta = data["choices"][0].get("delta") or {}
+        except (KeyError, IndexError, TypeError, AttributeError):
             delta = {}
         chunk = delta.get("content")
         if chunk:
             state["text"].append(chunk)
-            if state.get("first_text_at") is None:
-                state["first_text_at"] = monotonic()
+            _mark_token(state)
+        elif delta.get("reasoning_content") or delta.get("reasoning"):
+            _mark_token(state)  # 推理模型的思考内容同样计入 completion_tokens
         usage = data.get("usage")
         if isinstance(usage, dict):
             state["input_tokens"] = usage.get("prompt_tokens", state["input_tokens"])
@@ -317,6 +464,14 @@ class AnthropicProvider(BaseProvider):
 
     def _endpoint(self) -> str:
         return "/messages"
+
+    def _first_page_params(self) -> dict:
+        return {"limit": 1000}   # 默认每页仅 20 条
+
+    def _next_page_params(self, data: dict, params: dict) -> dict | None:
+        if data.get("has_more") and data.get("last_id"):
+            return {**params, "after_id": data["last_id"]}
+        return None
 
     def _chat_body(self, model: str, prompt: str, max_tokens: int, stream: bool) -> dict:
         body = {
@@ -345,6 +500,8 @@ class AnthropicProvider(BaseProvider):
             data = json.loads(payload)
         except ValueError:
             return
+        if not isinstance(data, dict):
+            return
         etype = data.get("type")
         if etype == "message_start":
             usage = (data.get("message") or {}).get("usage") or {}
@@ -355,8 +512,9 @@ class AnthropicProvider(BaseProvider):
                 chunk = delta.get("text", "")
                 if chunk:
                     state["text"].append(chunk)
-                    if state.get("first_text_at") is None:
-                        state["first_text_at"] = monotonic()
+                    _mark_token(state)
+            elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                _mark_token(state)
         elif etype == "message_delta":
             usage = data.get("usage") or {}
             if "output_tokens" in usage:
@@ -364,6 +522,8 @@ class AnthropicProvider(BaseProvider):
         elif etype == "message_stop":
             state["done"] = True
         elif etype == "error":
+            err = data.get("error") or {}
+            state["error"] = f"{err.get('type', 'error')}: {err.get('message', '')}"
             state["done"] = True
 
 

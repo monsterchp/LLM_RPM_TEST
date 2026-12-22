@@ -12,16 +12,19 @@ import re
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import urlparse
 
+from exporter import export_report
 from providers import (
     KIND_ANTHROPIC, KIND_AUTO, KIND_OPENAI,
     ProviderError, create_provider, detect_provider_kind,
 )
 from presets import PRESET_FILENAME, Preset, load_presets, preset_path, save_presets
 from rpm_tester import (
-    LogBus, SingleConfig, SingleTester, StressConfig, StressTester,
+    SINGLE_DEFAULT_MAX_TOKENS, SINGLE_DEFAULT_PROMPT,
+    LogBus, RateConfig, RateTester, SingleConfig, SingleTester,
+    StressConfig, StressTester,
 )
 
 # Windows 高 DPI 感知（失败也无妨）
@@ -46,6 +49,21 @@ LEVEL_STYLE = {
 LOG_MAX_LINES = 8000
 LOG_TRIM_TO = 6000
 
+MODE_STRESS = "压测模式（固定并发，测 RPM 上限）"
+MODE_RATE = "目标 RPM 模式（匀速发送）"
+MODE_SINGLE = "单次模式（测延迟详情）"
+
+MAX_CONCURRENCY = 200
+MAX_SINGLE_ITERATIONS = 50
+DEFAULT_DURATION_SEC = 60          # 压测 / 目标 RPM 模式默认时长，覆盖一个完整的分钟窗口
+DEFAULT_SINGLE_ITERATIONS = 5
+DEFAULT_PROMPT = "Say hi in one short sentence."
+DEFAULT_MAX_TOKENS = 64
+
+
+class InputError(ValueError):
+    """界面参数校验失败。"""
+
 
 class App:
     def __init__(self, root: tk.Tk):
@@ -54,6 +72,9 @@ class App:
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.busy = False
+        self.last_result: tuple | None = None   # (report, config, meta) 供导出
+        self._pending: tuple | None = None       # 运行中测试的 (config, meta)
+        self._settings_by_mode: dict[str, tuple[int, int, int, str]] = {}
         self._build_ui()
         self._poll_queue()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -62,7 +83,7 @@ class App:
 
     def _build_ui(self):
         self.root.title("LLM RPM 测试工具")
-        self.root.geometry("900x700")
+        self.root.geometry("1000x760")
         style = ttk.Style()
         style.configure(".", font=UI_FONT)
 
@@ -131,45 +152,70 @@ class App:
         # 3) 测试配置
         test = ttk.LabelFrame(main, text="测试配置", padding=6)
         test.pack(fill=tk.X, pady=(6, 0))
-        test.columnconfigure(7, weight=1)
+        test.columnconfigure(9, weight=1)
 
         ttk.Label(test, text="模式:").grid(row=0, column=0, sticky="w")
-        self.mode_var = tk.StringVar(value="压测模式（测 RPM 上限）")
+        self.mode_var = tk.StringVar(value=MODE_STRESS)
         mode_box = ttk.Combobox(
-            test, textvariable=self.mode_var, width=24, state="readonly",
-            values=["压测模式（测 RPM 上限）", "单次模式（测延迟详情）"])
-        mode_box.grid(row=0, column=1, sticky="w", padx=4)
+            test, textvariable=self.mode_var, width=30, state="readonly",
+            values=[MODE_STRESS, MODE_RATE, MODE_SINGLE])
+        mode_box.grid(row=0, column=1, columnspan=2, sticky="w", padx=4)
 
-        ttk.Label(test, text="时长(秒)/次数:").grid(row=0, column=2, sticky="w", padx=(8, 0))
-        self.duration_var = tk.IntVar(value=60)
+        ttk.Label(test, text="时长(秒)/次数:").grid(row=0, column=3, sticky="w", padx=(8, 0))
+        self.duration_var = tk.IntVar(value=DEFAULT_DURATION_SEC)
         self.duration_spin = ttk.Spinbox(test, from_=1, to=3600, width=6,
                                          textvariable=self.duration_var)
-        self.duration_spin.grid(row=0, column=3, padx=4)
+        self.duration_spin.grid(row=0, column=4, padx=4)
         self.duration_hint = ttk.Label(test, text="压测时长(秒)")
-        self.duration_hint.grid(row=0, column=4, sticky="w")
+        self.duration_hint.grid(row=0, column=5, columnspan=3, sticky="w")
         mode_box.bind("<<ComboboxSelected>>", self._on_mode_change)
 
-        ttk.Label(test, text="并发数:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.concurrency_label = ttk.Label(test, text="并发数:")
+        self.concurrency_label.grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.concurrency_var = tk.IntVar(value=1)
-        self.concurrency_spin = ttk.Spinbox(test, from_=1, to=50, width=6,
+        self.concurrency_spin = ttk.Spinbox(test, from_=1, to=MAX_CONCURRENCY, width=6,
                                             textvariable=self.concurrency_var)
         self.concurrency_spin.grid(row=1, column=1, sticky="w", padx=4, pady=(4, 0))
 
-        ttk.Label(test, text="max_tokens:").grid(row=1, column=2, sticky="w", padx=(8, 0), pady=(4, 0))
-        self.max_tokens_var = tk.IntVar(value=64)
-        ttk.Spinbox(test, from_=1, to=8192, width=6,
+        ttk.Label(test, text="max_tokens:").grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(4, 0))
+        self.max_tokens_var = tk.IntVar(value=DEFAULT_MAX_TOKENS)
+        ttk.Spinbox(test, from_=1, to=32768, width=6,
                     textvariable=self.max_tokens_var)\
-            .grid(row=1, column=3, padx=4, pady=(4, 0))
+            .grid(row=1, column=4, padx=4, pady=(4, 0))
 
         self.verbose_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(test, text="详细流量日志（打印每条请求/响应）",
                         variable=self.verbose_var)\
-            .grid(row=1, column=4, columnspan=4, sticky="w", padx=(8, 0), pady=(4, 0))
+            .grid(row=1, column=5, columnspan=3, sticky="w", padx=(8, 0), pady=(4, 0))
 
-        ttk.Label(test, text="请求内容:").grid(row=2, column=0, sticky="w", pady=(4, 0))
-        self.prompt_var = tk.StringVar(value="Say hi in one short sentence.")
+        ttk.Label(test, text="读超时(秒):").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.timeout_var = tk.IntVar(value=60)
+        ttk.Spinbox(test, from_=5, to=600, width=6, textvariable=self.timeout_var)\
+            .grid(row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+
+        # 目标 RPM 模式参数（其他模式下禁用）
+        ttk.Label(test, text="目标RPM:").grid(row=2, column=3, sticky="w", padx=(8, 0), pady=(4, 0))
+        self.target_rpm_var = tk.IntVar(value=60)
+        self.target_rpm_spin = ttk.Spinbox(test, from_=1, to=100000, width=6,
+                                           textvariable=self.target_rpm_var)
+        self.target_rpm_spin.grid(row=2, column=4, padx=4, pady=(4, 0))
+        ttk.Label(test, text="阶梯步长RPM(0=不递增):")\
+            .grid(row=2, column=5, sticky="w", padx=(8, 0), pady=(4, 0))
+        self.ramp_step_var = tk.IntVar(value=0)
+        self.ramp_step_spin = ttk.Spinbox(test, from_=0, to=100000, width=6,
+                                          textvariable=self.ramp_step_var)
+        self.ramp_step_spin.grid(row=2, column=6, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(test, text="每阶(秒):").grid(row=2, column=7, sticky="w", padx=(8, 0), pady=(4, 0))
+        self.step_sec_var = tk.IntVar(value=60)
+        self.step_sec_spin = ttk.Spinbox(test, from_=5, to=3600, width=6,
+                                         textvariable=self.step_sec_var)
+        self.step_sec_spin.grid(row=2, column=8, sticky="w", padx=4, pady=(4, 0))
+        self.rate_widgets = (self.target_rpm_spin, self.ramp_step_spin, self.step_sec_spin)
+
+        ttk.Label(test, text="请求内容:").grid(row=3, column=0, sticky="w", pady=(4, 0))
+        self.prompt_var = tk.StringVar(value=DEFAULT_PROMPT)
         ttk.Entry(test, textvariable=self.prompt_var)\
-            .grid(row=2, column=1, columnspan=7, sticky="ew", padx=4, pady=(4, 0))
+            .grid(row=3, column=1, columnspan=8, sticky="ew", padx=4, pady=(4, 0))
 
         btn_row = ttk.Frame(main)
         btn_row.pack(fill=tk.X, pady=6)
@@ -178,6 +224,9 @@ class App:
         self.stop_btn = ttk.Button(btn_row, text="■ 停止", command=self.on_stop,
                                    state=tk.DISABLED)
         self.stop_btn.pack(side=tk.LEFT, padx=6)
+        self.export_btn = ttk.Button(btn_row, text="导出结果", command=self.on_export,
+                                     state=tk.DISABLED)
+        self.export_btn.pack(side=tk.LEFT)
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(btn_row, textvariable=self.status_var, foreground="#1565C0")\
             .pack(side=tk.LEFT, padx=12)
@@ -198,6 +247,7 @@ class App:
             else:
                 self.log_text.tag_configure(tag, foreground=color)
 
+        self._on_mode_change()
         self._load_presets()
 
     # ---------- 预设 Base URL / API Key ----------
@@ -314,14 +364,61 @@ class App:
         self._append_log("INFO", f"已选择预设 #{p.index} {p.name}: {p.base_url}")
 
     def _on_mode_change(self, _event=None):
-        if self.mode_var.get().startswith("压测"):
-            self.duration_hint.config(text="压测时长(秒)")
-            if self.duration_var.get() < 5:
-                self.duration_var.set(60)
-        else:
+        mode = self.mode_var.get()
+        rate_state = tk.NORMAL if mode == MODE_RATE else tk.DISABLED
+        for w in self.rate_widgets:
+            w.config(state=rate_state)
+        self.concurrency_label.config(text="最大在途:" if mode == MODE_RATE else "并发数:")
+        self.concurrency_spin.config(state=tk.DISABLED if mode == MODE_SINGLE else tk.NORMAL)
+        if mode == MODE_SINGLE:
             self.duration_hint.config(text="请求次数")
-            if self.duration_var.get() > 50:
-                self.duration_var.set(5)
+        else:
+            self.duration_hint.config(
+                text="时长(秒)，阶梯递增时忽略" if mode == MODE_RATE else "压测时长(秒)")
+        # 各模式分别记忆「并发数/最大在途」、时长/次数、max_tokens、请求内容：
+        # 压测/目标 RPM 用短输出以压低单请求耗时；单次模式测 tok/s 需要长输出
+        prev = getattr(self, "_prev_mode", None)
+        if prev is not None and prev != mode:
+            d_conc, d_dur, d_tok, _ = self._mode_defaults(prev)
+            self._settings_by_mode[prev] = (
+                self._safe_int(self.concurrency_var, d_conc),
+                self._safe_int(self.duration_var, d_dur),
+                self._safe_int(self.max_tokens_var, d_tok),
+                self.prompt_var.get(),
+            )
+            concurrency, duration, max_tokens, prompt = self._settings_by_mode.get(
+                mode, self._mode_defaults(mode))
+            self.concurrency_var.set(concurrency)
+            self.duration_var.set(duration)
+            self.max_tokens_var.set(max_tokens)
+            self.prompt_var.set(prompt)
+        self._prev_mode = mode
+
+    @staticmethod
+    def _mode_defaults(mode: str) -> tuple[int, int, int, str]:
+        """(并发数/最大在途, 时长秒/请求次数, max_tokens, 请求内容)"""
+        if mode == MODE_SINGLE:
+            return 1, DEFAULT_SINGLE_ITERATIONS, SINGLE_DEFAULT_MAX_TOKENS, SINGLE_DEFAULT_PROMPT
+        concurrency = 50 if mode == MODE_RATE else 1
+        return concurrency, DEFAULT_DURATION_SEC, DEFAULT_MAX_TOKENS, DEFAULT_PROMPT
+
+    @staticmethod
+    def _safe_int(var: tk.Variable, default: int) -> int:
+        try:
+            return int(var.get())
+        except (tk.TclError, ValueError):
+            return default
+
+    @staticmethod
+    def _read_int(var: tk.Variable, label: str, lo: int, hi: int) -> int:
+        """读取并校验整数输入，非法时抛 InputError（不改变界面状态）。"""
+        try:
+            value = int(var.get())
+        except (tk.TclError, ValueError):
+            raise InputError(f"「{label}」必须是整数") from None
+        if not lo <= value <= hi:
+            raise InputError(f"「{label}」需在 {lo} ~ {hi} 之间，当前为 {value}")
+        return value
 
     # ---------- 日志渲染（仅主线程调用） ----------
 
@@ -423,6 +520,30 @@ class App:
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _build_test_config(self, model: str, prompt: str):
+        """校验界面输入并生成配置；非法输入抛 InputError。"""
+        mode = self.mode_var.get()
+        common = dict(
+            model=model, prompt=prompt,
+            max_tokens=self._read_int(self.max_tokens_var, "max_tokens", 1, 1_000_000),
+            verbose_traffic=self.verbose_var.get(),
+            read_timeout=float(self._read_int(self.timeout_var, "读超时(秒)", 1, 3600)),
+        )
+        if mode == MODE_SINGLE:
+            return SingleConfig(iterations=self._read_int(
+                self.duration_var, "请求次数", 1, MAX_SINGLE_ITERATIONS), **common)
+        duration = self._read_int(self.duration_var, "时长(秒)", 1, 24 * 3600)
+        concurrency_label = "最大在途" if mode == MODE_RATE else "并发数"
+        concurrency = self._read_int(self.concurrency_var, concurrency_label, 1, MAX_CONCURRENCY)
+        if mode == MODE_RATE:
+            return RateConfig(
+                target_rpm=self._read_int(self.target_rpm_var, "目标RPM", 1, 100_000),
+                duration_sec=duration,
+                ramp_step_rpm=self._read_int(self.ramp_step_var, "阶梯步长RPM", 0, 100_000),
+                step_sec=self._read_int(self.step_sec_var, "每阶(秒)", 1, 24 * 3600),
+                max_concurrency=concurrency, **common)
+        return StressConfig(duration_sec=duration, concurrency=concurrency, **common)
+
     def on_start(self):
         if self.busy:
             return
@@ -434,33 +555,31 @@ class App:
         if not model:
             self._append_log("ERROR", "请先选择或输入模型名称")
             return
-        prompt = self.prompt_var.get().strip() or "Say hi."
+        prompt = self.prompt_var.get().strip() or self._mode_defaults(self.mode_var.get())[3]
+        try:
+            cfg = self._build_test_config(model, prompt)
+        except InputError as e:
+            self._append_log("ERROR", f"参数错误: {e}")
+            return
 
         self.stop_event = threading.Event()
         self.busy = True
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
         self.list_btn.config(state=tk.DISABLED)
+        self.export_btn.config(state=tk.DISABLED)
         factory = self._make_factory()
         bus = LogBus(self.q)
+        self._pending = (cfg, {"base_url": url, "api_format": self.kind_var.get(),
+                               "mode": self.mode_var.get()})
 
-        if self.mode_var.get().startswith("压测"):
-            cfg = StressConfig(
-                model=model, prompt=prompt,
-                max_tokens=max(self.max_tokens_var.get(), 1),
-                duration_sec=max(self.duration_var.get(), 1),
-                concurrency=max(self.concurrency_var.get(), 1),
-                verbose_traffic=self.verbose_var.get(),
-            )
+        if isinstance(cfg, StressConfig):
             tester = StressTester(factory, cfg, self.stop_event, bus)
             self.status_var.set("压测运行中…")
+        elif isinstance(cfg, RateConfig):
+            tester = RateTester(factory, cfg, self.stop_event, bus)
+            self.status_var.set("目标 RPM 测试运行中…")
         else:
-            cfg = SingleConfig(
-                model=model, prompt=prompt,
-                max_tokens=max(self.max_tokens_var.get(), 1),
-                iterations=max(min(self.duration_var.get(), 50), 1),
-                verbose_traffic=self.verbose_var.get(),
-            )
             tester = SingleTester(factory, cfg, self.stop_event, bus)
             self.status_var.set("单次测试运行中…")
 
@@ -478,7 +597,7 @@ class App:
     def on_stop(self):
         if not self.busy:
             return
-        self._append_log("WARN", "正在停止（等待在途请求完成）…")
+        self._append_log("WARN", "正在停止（在途请求最多再等几秒，超时则放弃）…")
         self.stop_event.set()
 
     def _on_worker_done(self, report):
@@ -487,12 +606,36 @@ class App:
         self.start_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
         self.list_btn.config(state=tk.NORMAL)
+        if report is not None and self._pending is not None:
+            cfg, meta = self._pending
+            self.last_result = (report, cfg, meta)
+            self.export_btn.config(state=tk.NORMAL)
         if report is None:
             self.status_var.set("测试异常终止")
+        elif getattr(report, "aborted_reason", None):
+            self.status_var.set("已自动终止（配置错误？）")
         elif getattr(report, "stopped_by_user", False):
             self.status_var.set("已停止")
         else:
             self.status_var.set("测试完成")
+
+    def on_export(self):
+        if self.last_result is None:
+            return
+        report, cfg, meta = self.last_result
+        default = f"rpm_{report.mode}_{datetime.now():%Y%m%d_%H%M%S}.json"
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出测试结果", initialfile=default,
+            defaultextension=".json",
+            filetypes=[("JSON（报告 + 明细）", "*.json"), ("CSV（每请求明细）", "*.csv")])
+        if not path:
+            return
+        try:
+            export_report(path, report, cfg, meta)
+        except Exception as e:
+            self._append_log("ERROR", f"导出失败: {e}")
+            return
+        self._append_log("INFO", f"已导出 {len(report.records)} 条明细到 {path}")
 
     def _on_close(self):
         """关窗：先通知工作线程停止，再销毁窗口。"""

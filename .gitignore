@@ -1,2 +1,11 @@
 # 本地 Base URL / API Key 预设（含密钥，不要提交）
 base_urls.csv
+base_urls.csv.tmp
+
+# Python 缓存 / 构建产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
